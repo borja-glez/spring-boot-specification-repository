@@ -1,15 +1,26 @@
 package com.borjaglez.specrepository.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import jakarta.servlet.http.HttpServletRequest;
+
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.data.domain.Sort;
+import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import com.borjaglez.specrepository.core.AllowedFieldsPolicy;
 import com.borjaglez.specrepository.core.DisallowedFieldException;
@@ -24,7 +35,15 @@ import com.borjaglez.specrepository.core.QueryPlan;
  * between the snippet markers is the one in the guide, where the class is a top-level
  * {@code @Component} instead of a static nested class.
  */
+@WebMvcTest(ContractFirstGuideExampleTest.ProductsController.class)
+@ContextConfiguration(
+    classes = {
+      ContractFirstGuideExampleTest.ProductsController.class,
+      ContractFirstGuideExampleTest.ProductSearch.class
+    })
 class ContractFirstGuideExampleTest {
+
+  @Autowired private MockMvc mvc;
 
   static class Product {}
 
@@ -41,18 +60,9 @@ class ContractFirstGuideExampleTest {
       this.parser = parser;
     }
 
-    // A generated interface passes null for an optional list that the client did not send.
-    QueryPlan<Product> toPlan(List<String> filter, List<String> orFilter, List<String> sort) {
+    QueryPlan<Product> toPlan(Map<String, String[]> parameters) {
       Map<String, List<String>> params = new LinkedHashMap<>();
-      if (filter != null) {
-        params.put("filter", filter);
-      }
-      if (orFilter != null) {
-        params.put("orFilter", orFilter);
-      }
-      if (sort != null) {
-        params.put("sort", sort);
-      }
+      parameters.forEach((name, values) -> params.put(name, List.of(values)));
       QueryPlan<Product> plan = parser.toQueryPlan(Product.class, params, POLICY, Set.of("name"));
       // The parser does not check the fields: fail now, with a 400, instead of when the query runs.
       POLICY.validate(plan);
@@ -62,15 +72,93 @@ class ContractFirstGuideExampleTest {
 
   // --- end snippet ---
 
-  private final ProductSearch search = new ProductSearch(new HttpFilterParser());
+  // Stand in for the generated interface so Spring MVC performs the same list binding.
+  interface ProductsApi {
+    @GetMapping("/products")
+    void searchProducts(
+        @RequestParam(name = "filter", required = false) List<String> filter,
+        @RequestParam(name = "orFilter", required = false) List<String> orFilter,
+        @RequestParam(name = "sort", required = false) List<String> sort);
+  }
+
+  @RestController
+  static class ProductsController implements ProductsApi {
+    private final ProductSearch search;
+    private final HttpServletRequest request;
+
+    ProductsController(ProductSearch search, HttpServletRequest request) {
+      this.search = search;
+      this.request = request;
+    }
+
+    @Override
+    public void searchProducts(List<String> filter, List<String> orFilter, List<String> sort) {
+      QueryPlan<Product> plan = search.toPlan(request.getParameterMap());
+      // Inspect the plan the guide would hand to the repository.
+      request.setAttribute("plan", plan);
+    }
+  }
+
+  private QueryPlan<?> planFor(MockHttpServletRequestBuilder request) throws Exception {
+    return (QueryPlan<?>)
+        mvc.perform(request)
+            .andExpect(status().isOk())
+            .andReturn()
+            .getRequest()
+            .getAttribute("plan");
+  }
 
   @Test
-  void shouldBuildAPlanWithFilterOrGroupAndSort() {
-    QueryPlan<Product> plan =
-        search.toPlan(
-            List.of("name:contains:john"),
-            List.of("status:eq:ACTIVE;category.name:eq:Books"),
-            List.of("createdAt,desc"));
+  void shouldKeepTheDirectionOfASingleSort() throws Exception {
+    QueryPlan<?> plan = planFor(get("/products").queryParam("sort", "name,desc"));
+
+    assertThat(plan.sort()).isEqualTo(Sort.by(Sort.Order.desc("name")));
+  }
+
+  @Test
+  void shouldKeepACommaInASingleFilterValue() throws Exception {
+    QueryPlan<?> plan = planFor(get("/products").queryParam("filter", "name:contains:sal, aceite"));
+
+    assertThat(plan.rootCondition().conditions())
+        .containsExactly(
+            new PredicateCondition("name", Operators.CONTAINS, "sal, aceite", true, false));
+  }
+
+  @Test
+  void shouldKeepCommasInsideInValuesAndPreserveRepeatedSortOrder() throws Exception {
+    QueryPlan<?> plan =
+        planFor(
+            get("/products")
+                .queryParam("filter", "name:in:sal, fina|sal, gruesa")
+                .queryParam("sort", "name,desc", "createdAt,asc"));
+
+    assertThat(plan.rootCondition().conditions())
+        .containsExactly(
+            new PredicateCondition(
+                "name", Operators.IN, List.of("sal, fina", "sal, gruesa"), false, false));
+    assertThat(plan.sort())
+        .isEqualTo(Sort.by(Sort.Order.desc("name"), Sort.Order.asc("createdAt")));
+  }
+
+  @Test
+  void shouldRejectACommaAsTheBetweenSeparator() throws Exception {
+    mvc.perform(get("/products").queryParam("filter", "name:between:10,20"))
+        .andExpect(status().isBadRequest())
+        .andExpect(
+            result ->
+                assertThat(result.getResolvedException())
+                    .isInstanceOf(HttpFilterSyntaxException.class)
+                    .hasMessageContaining("requires exactly 2 non-empty values"));
+  }
+
+  @Test
+  void shouldBuildAPlanWithFilterOrGroupAndSort() throws Exception {
+    QueryPlan<?> plan =
+        planFor(
+            get("/products")
+                .queryParam("filter", "name:contains:john")
+                .queryParam("orFilter", "status:eq:ACTIVE;category.name:eq:Books, Music")
+                .queryParam("sort", "createdAt,desc"));
 
     assertThat(plan.entityType()).isEqualTo(Product.class);
     assertThat(plan.rootCondition().logicalOperator()).isEqualTo(LogicalOperator.AND);
@@ -82,35 +170,43 @@ class ContractFirstGuideExampleTest {
                 List.of(
                     new PredicateCondition("status", Operators.EQUALS, "ACTIVE", false, false),
                     new PredicateCondition(
-                        "category.name", Operators.EQUALS, "Books", false, false))));
+                        "category.name", Operators.EQUALS, "Books, Music", false, false))));
     assertThat(plan.sort()).isEqualTo(Sort.by(Sort.Order.desc("createdAt")));
   }
 
   @Test
-  void shouldToleratePartiallyAbsentParameters() {
-    QueryPlan<Product> plan = search.toPlan(List.of("status:eq:ACTIVE"), null, null);
+  void shouldToleratePartiallyAbsentParameters() throws Exception {
+    QueryPlan<?> plan = planFor(get("/products").queryParam("filter", "status:eq:ACTIVE"));
 
     assertThat(plan.rootCondition().conditions()).hasSize(1);
     assertThat(plan.sort().isUnsorted()).isTrue();
   }
 
   @Test
-  void shouldToleratePlainAbsentParameters() {
-    QueryPlan<Product> plan = search.toPlan(null, null, null);
+  void shouldToleratePlainAbsentParameters() throws Exception {
+    QueryPlan<?> plan = planFor(get("/products"));
 
     assertThat(plan.rootCondition().conditions()).isEmpty();
     assertThat(plan.sort().isUnsorted()).isTrue();
   }
 
   @Test
-  void shouldRejectAFilterOnAFieldOutsideTheAllowList() {
-    assertThatThrownBy(() -> search.toPlan(List.of("passwordHash:eq:x"), null, null))
-        .isInstanceOf(DisallowedFieldException.class);
+  void shouldRejectAFilterOnAFieldOutsideTheAllowList() throws Exception {
+    mvc.perform(get("/products").queryParam("filter", "passwordHash:eq:x"))
+        .andExpect(status().isBadRequest())
+        .andExpect(
+            result ->
+                assertThat(result.getResolvedException())
+                    .isInstanceOf(DisallowedFieldException.class));
   }
 
   @Test
-  void shouldRejectASortOnAFieldOutsideTheAllowList() {
-    assertThatThrownBy(() -> search.toPlan(null, null, List.of("status,asc")))
-        .isInstanceOf(DisallowedFieldException.class);
+  void shouldRejectASortOnAFieldOutsideTheAllowList() throws Exception {
+    mvc.perform(get("/products").queryParam("sort", "status,asc"))
+        .andExpect(status().isBadRequest())
+        .andExpect(
+            result ->
+                assertThat(result.getResolvedException())
+                    .isInstanceOf(DisallowedFieldException.class));
   }
 }
