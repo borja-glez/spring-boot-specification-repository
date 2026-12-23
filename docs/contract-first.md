@@ -2,10 +2,10 @@
 
 This guide is for APIs that are written as an OpenAPI document first, with the controllers
 implementing interfaces generated from it (OpenAPI Generator, for example). It shows how to describe
-the `filter`, `orFilter` and `sort` parameters in the contract, and how to turn what the generated
-interface hands you into a `QueryPlan`.
+the `filter`, `orFilter` and `sort` parameters in the contract and turn the request parameters into
+a `QueryPlan`.
 
-<p align="center"><img src="assets/diagrams/contract-first.svg" alt="Contract-first flow: at build time the specrepo-filters.yaml fragment from the specification-repository-http jar is copied next to your OpenAPI contract, which references its parameters and its SpecrepoInvalidFilter 400 response, and OpenAPI Generator turns the contract into the ProductsApi interface; at run time ProductsController implements it and calls your ProductSearch component, which passes the filter, orFilter and sort lists to HttpFilterParser.toQueryPlan (the parser stores the AllowedFieldsPolicy in the plan but checks no field) and then calls POLICY.validate(plan) itself; the plan goes to repository.query(plan) with a tenant server condition and is checked again when the query runs; a disallowed field is answered with a 400 Problem Details response" width="100%"></p>
+<p align="center"><img src="assets/diagrams/contract-first.svg" alt="Contract-first flow: at build time the specrepo-filters.yaml fragment from the specification-repository-http jar is copied next to your OpenAPI contract, which references its parameters and its SpecrepoInvalidFilter 400 response, and OpenAPI Generator turns the contract into the ProductsApi interface; at run time ProductsController passes the servlet parameter map to ProductSearch, which preserves each value for HttpFilterParser.toQueryPlan (the parser stores the AllowedFieldsPolicy in the plan but checks no field) and then calls POLICY.validate(plan) itself; the plan goes to repository.query(plan) with a tenant server condition and is checked again when the query runs; a disallowed field is answered with a 400 Problem Details response" width="100%"></p>
 
 Read [security.md](security.md) first: the field allow-list is still mandatory here.
 
@@ -14,7 +14,7 @@ Read [security.md](security.md) first: the field allow-list is still mandatory h
 | | Code-first | Contract-first |
 |---|---|---|
 | Source of truth | the controller (`@FilterableQuery`) | the OpenAPI document |
-| Parameters bound by | `QueryPlanArgumentResolver` | the generated interface, then your code |
+| Parameters bound by | `QueryPlanArgumentResolver` | your controller reads the servlet parameter map |
 | Allow-list declared in | the annotation | your code, mirrored in the contract |
 | OpenAPI document | generated from the code; springdoc does not describe the `@FilterableQuery` parameters yet (planned in [#133](https://github.com/borja-glez/spring-boot-specification-repository/issues/133)) | written by you |
 
@@ -130,9 +130,16 @@ they do not drift.
 
 ## 4. The controller
 
-The generated interface gives you the parameters as `List<String>`, and `null` when the client did
-not send an optional one. Build the parameter map tolerating `null` (`Map.of` throws on a `null`
-value) and call `HttpFilterParser#toQueryPlan(Class, Map, AllowedFieldsPolicy, Set)`:
+Keep the generated `List<String>` arguments in the controller signature. When a parameter occurs
+once, Spring MVC splits its value at commas while binding the list. For example, `sort=name,desc`
+becomes `["name", "desc"]` and `filter=name:contains:sal, aceite` becomes
+`["name:contains:sal", "aceite"]`. Repeated parameters can hide the problem because Spring
+receives their separate values as an array.
+
+Inject `jakarta.servlet.http.HttpServletRequest` into the controller. Spring supplies the current
+request, and `getParameterMap()` gives you one decoded string per occurrence, with commas intact.
+An absent parameter has no entry. Copy each array to a list under its original name so the parser
+can look up the names configured by `specrepository.http.*`.
 
 ```java
 @Component
@@ -148,18 +155,9 @@ class ProductSearch {
     this.parser = parser;
   }
 
-  // A generated interface passes null for an optional list that the client did not send.
-  QueryPlan<Product> toPlan(List<String> filter, List<String> orFilter, List<String> sort) {
+  QueryPlan<Product> toPlan(Map<String, String[]> parameters) {
     Map<String, List<String>> params = new LinkedHashMap<>();
-    if (filter != null) {
-      params.put("filter", filter);
-    }
-    if (orFilter != null) {
-      params.put("orFilter", orFilter);
-    }
-    if (sort != null) {
-      params.put("sort", sort);
-    }
+    parameters.forEach((name, values) -> params.put(name, List.of(values)));
     QueryPlan<Product> plan = parser.toQueryPlan(Product.class, params, POLICY, Set.of("name"));
     // The parser does not check the fields: fail now, with a 400, instead of when the query runs.
     POLICY.validate(plan);
@@ -168,7 +166,7 @@ class ProductSearch {
 }
 ```
 
-This code is compiled and run by `ContractFirstGuideExampleTest`.
+`ContractFirstGuideExampleTest` runs this code through Spring MVC with MockMvc.
 
 The fourth argument of `toQueryPlan`, `Set.of("name")`, lists the fields matched
 case-insensitively, like `caseInsensitiveFields` of `@FilterableQuery`. On `name`, the `eq`, `neq`,
@@ -197,26 +195,29 @@ class ProductsController implements ProductsApi {
 
   private final ProductSearch search;
   private final ProductRepository repository; // extends SpecificationRepository<Product, Long>
+  private final HttpServletRequest request;
 
-  ProductsController(ProductSearch search, ProductRepository repository) {
+  ProductsController(
+      ProductSearch search, ProductRepository repository, HttpServletRequest request) {
     this.search = search;
     this.repository = repository;
+    this.request = request;
   }
 
   @Override
   public ResponseEntity<List<ProductDto>> searchProducts(
       List<String> filter, List<String> orFilter, List<String> sort) {
-    QueryPlan<Product> plan = search.toPlan(filter, orFilter, sort);
+    QueryPlan<Product> plan = search.toPlan(request.getParameterMap());
     List<Product> products =
-        repository.query(plan).where("tenantId", FilterOperator.EQ, currentTenantId()).findAll();
+        repository.query(plan).where("tenantId", Operators.EQUALS, currentTenantId()).findAll();
     return ResponseEntity.ok(products.stream().map(ProductDto::from).toList());
   }
 }
 ```
 
-`ProductsApi`, `ProductRepository`, `ProductDto` and `currentTenantId()` are yours. This controller
-is a sketch and is not compiled by the test, which has no JPA repository; the tenant field must not
-be in the allow-list.
+Supply your own `ProductsApi`, `ProductRepository`, `ProductDto` and `currentTenantId()`. Keep the
+tenant field out of the allow-list. The test models the generated interface and checks the plan
+at the point where this controller calls the repository.
 
 Pagination works as in the code-first case: add the paging parameters to the contract and pass a
 `Pageable` to `findAll(Pageable)` or `findSlice(Pageable)`. A sort in the `Pageable` is validated
@@ -235,13 +236,20 @@ error names a field. See [HTTP status of each exception](security.md#http-status
 
 ## 6. Hexagonal architectures
 
-If the domain must not depend on the library, pass the raw parameters inwards as a value of your
-own (a record with the three lists, `null` allowed) and let the persistence adapter call
-`HttpFilterParser` and the repository. The allow-list then lives in the adapter, next to the entity
-fields, and the REST adapter only copies the generated parameters into the record.
+In the REST adapter, read each configured name with `request.getParameterValues(name)`. Copy the
+values into a record with three lists, keeping `null` for an absent parameter. The persistence
+adapter can then build the map with the configured names, omit absent entries and call
+`HttpFilterParser` and the repository. The allow-list stays next to the entity fields, and the
+domain stays independent of the servlet API and the library.
 
 ## 7. Limitations
 
+- With method validation active, a generated `@Pattern` on each list item checks the values Spring
+  bound. It can reject a fragment such as `desc` before the controller runs. Rely on item patterns
+  only when the binding preserves whole values. Reading the request inside the method cannot undo
+  an earlier validation failure.
+- The default separator for `between`, `in` and `notin` is `|`. For example, `name:between:10,20`
+  is invalid. Use `name:between:10|20` for two bounds.
 - The separators have no escape character: a value of `in`, `notin` or `between` cannot contain
   `|`, and a value inside `orFilter` cannot contain `;`.
 - An empty value cannot be expressed.
