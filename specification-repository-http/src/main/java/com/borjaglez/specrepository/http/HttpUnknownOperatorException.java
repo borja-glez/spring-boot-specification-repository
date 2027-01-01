@@ -9,7 +9,7 @@ public class HttpUnknownOperatorException extends IllegalArgumentException {
   private final String operator;
 
   public HttpUnknownOperatorException(String operator) {
-    super("Unknown filter operator '" + operator + "'");
+    super("Unknown filter operator '" + HttpFilterSyntaxException.preview(operator) + "'");
     this.operator = operator;
   }
 

@@ -265,6 +265,88 @@ class HttpFilterParserTest {
   }
 
   @Nested
+  class ErrorMessageTests {
+
+    @Test
+    void shouldBoundAnExpressionWithoutASeparatorAndKeepTheOriginal() {
+      String raw = "a".repeat(10_000);
+      assertThatThrownBy(() -> parser.parse(Map.of("filter", List.of(raw))))
+          .isInstanceOfSatisfying(
+              HttpFilterSyntaxException.class,
+              ex -> {
+                assertThat(ex.getMessage()).hasSizeLessThan(300);
+                assertThat(ex.getMessage())
+                    .isEqualTo(
+                        "Invalid filter expression '"
+                            + "a".repeat(100)
+                            + "...': missing field name or operator separator");
+                assertThat(ex.rawExpression()).isEqualTo(raw);
+              });
+    }
+
+    @Test
+    void shouldKeepAnExpressionAtTheBoundaryIntact() {
+      String raw = "a".repeat(100);
+      assertThatThrownBy(() -> parser.parse(Map.of("filter", List.of(raw))))
+          .hasMessage(
+              "Invalid filter expression '" + raw + "': missing field name or operator separator");
+    }
+
+    @Test
+    void shouldNotSplitASurrogatePairAtTheBoundary() {
+      String prefix = "a".repeat(99);
+      String raw = prefix + "\uD83D\uDE80";
+      assertThatThrownBy(() -> parser.parse(Map.of("filter", List.of(raw))))
+          .hasMessage(
+              "Invalid filter expression '"
+                  + prefix
+                  + "...': missing field name or operator separator");
+    }
+
+    @Test
+    void shouldBoundTheUnknownOperatorWithoutChangingItsAccessor() {
+      var config = HttpFilterParserConfiguration.builder().allowedOperators(Set.of("eq")).build();
+      var restricted = new HttpFilterParser(config);
+      String operator = "Z".repeat(101);
+      assertThatThrownBy(() -> restricted.parse(Map.of("filter", List.of("name:" + operator))))
+          .hasMessage("Unknown filter operator '" + "Z".repeat(100) + "...'")
+          .isInstanceOfSatisfying(
+              HttpUnknownOperatorException.class,
+              ex -> assertThat(ex.operator()).isEqualTo(operator));
+    }
+
+    @Test
+    void shouldBoundInputRepeatedInTheReason() {
+      String longInput = "x".repeat(100) + "tail";
+      assertThatThrownBy(() -> parser.parse(Map.of("filter", List.of("!" + longInput + ":eq:1"))))
+          .hasMessageContaining("invalid field name")
+          .hasMessageNotContaining("tail");
+      assertThatThrownBy(() -> parser.parse(Map.of("filter", List.of("name:" + longInput))))
+          .hasMessageContaining("value is required for operator")
+          .hasMessageNotContaining("tail");
+      assertThatThrownBy(() -> parser.parse(Map.of("sort", List.of("name," + longInput))))
+          .hasMessageContaining("expected 'asc' or 'desc'")
+          .hasMessageNotContaining("tail");
+    }
+
+    @Test
+    void shouldKeepTheOperatorAndLimitForALongField() {
+      String field = "x".repeat(100) + "tail";
+      var config =
+          HttpFilterParserConfiguration.builder().maxValuesPerFilter(1).maxValueLength(1).build();
+      var limited = new HttpFilterParser(config);
+      assertThatThrownBy(() -> limited.parse(Map.of("filter", List.of(field + ":in:1|2"))))
+          .hasMessageContaining(":in")
+          .hasMessageContaining("too many values (max 1)")
+          .hasMessageNotContaining("tail");
+      assertThatThrownBy(() -> limited.parse(Map.of("filter", List.of(field + ":eq:12"))))
+          .hasMessageContaining(":eq")
+          .hasMessageContaining("value too long (max 1 characters)")
+          .hasMessageNotContaining("tail");
+    }
+  }
+
+  @Nested
   class ValueLimitTests {
 
     private String values(int count) {
