@@ -1,5 +1,6 @@
 package com.borjaglez.specrepository.http;
 
+import static com.borjaglez.specrepository.http.HttpFilterSyntaxException.preview;
 import static org.apiguardian.api.API.Status.STABLE;
 
 import java.util.ArrayList;
@@ -207,7 +208,8 @@ public final class HttpFilterParser {
       return null;
     }
     if (rawValue == null || rawValue.isEmpty()) {
-      throw new HttpFilterSyntaxException(raw, "value is required for operator '" + operator + "'");
+      throw new HttpFilterSyntaxException(
+          raw, "value is required for operator '" + preview(operator) + "'");
     }
     if (MULTI_VALUE_OPERATORS.contains(lowerOp)) {
       List<String> values =
@@ -218,9 +220,8 @@ public final class HttpFilterParser {
               raw, "operator '" + operator + "' requires exactly 2 non-empty values");
         }
       } else if (values.size() > config.maxValuesPerFilter()) {
-        throw new HttpFilterSyntaxException(
-            field + ":" + operator,
-            "too many values (max " + config.maxValuesPerFilter() + ") for field '" + field + "'");
+        throw HttpFilterSyntaxException.valueLimit(
+            field, operator, "too many values (max " + config.maxValuesPerFilter() + ")");
       }
       for (String value : values) {
         validateValueLength(field, operator, value);
@@ -237,13 +238,8 @@ public final class HttpFilterParser {
    */
   private void validateValueLength(String field, String operator, String value) {
     if (value.length() > config.maxValueLength()) {
-      throw new HttpFilterSyntaxException(
-          field + ":" + operator,
-          "value too long (max "
-              + config.maxValueLength()
-              + " characters) for field '"
-              + field
-              + "'");
+      throw HttpFilterSyntaxException.valueLimit(
+          field, operator, "value too long (max " + config.maxValueLength() + " characters)");
     }
   }
 
@@ -286,7 +282,10 @@ public final class HttpFilterParser {
       case "desc" -> Sort.Order.desc(field);
       default ->
           throw new HttpFilterSyntaxException(
-              raw, "invalid sort direction '" + parts[1].trim() + "' (expected 'asc' or 'desc')");
+              raw,
+              "invalid sort direction '"
+                  + preview(parts[1].trim())
+                  + "' (expected 'asc' or 'desc')");
     };
   }
 
@@ -299,7 +298,7 @@ public final class HttpFilterParser {
 
   private void validateFieldName(String raw, String field) {
     if (!SAFE_FIELD_NAME.matcher(field).matches()) {
-      throw new HttpFilterSyntaxException(raw, "invalid field name '" + field + "'");
+      throw new HttpFilterSyntaxException(raw, "invalid field name '" + preview(field) + "'");
     }
   }
 
